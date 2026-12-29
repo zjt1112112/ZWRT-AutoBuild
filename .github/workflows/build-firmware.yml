@@ -1,0 +1,784 @@
+name: Build ZWRT Firmware
+
+# 每天 2 次（北京时间 00:23 与 12:26）自动编译；GitHub schedule 按 UTC，故写前一日 16:23 与当日 04:26
+# 刻意避开整点/0 分，降低 GitHub Actions 定时调度延迟或被丢弃的概率
+on:
+  schedule:
+    - cron: '23 16 * * *'
+    - cron: '26 4 * * *'
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: 'fxfall/ZWRT 的 ref（分支/标签/commit），默认 next'
+        required: false
+        default: 'next'
+      release:
+        description: '是否发布到 Releases'
+        type: boolean
+        required: false
+        default: true
+      check_only:
+        description: '只校验配置不编译（约 10 分钟）'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: zwrt-build
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+      stamp: ${{ steps.matrix.outputs.stamp }}
+      do_release: ${{ steps.matrix.outputs.do_release }}
+      check_only: ${{ steps.matrix.outputs.check_only }}
+      upstream_sha: ${{ steps.upstream.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: 解析统一上游 commit（保证一轮内 6 项构建源码完全一致）
+        id: upstream
+        run: |
+          set -euo pipefail
+          REF="${{ inputs.upstream_ref || 'next' }}"
+          if [[ "$REF" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            SHA="$REF"
+          else
+            SHA=$(git ls-remote https://github.com/fxfall/ZWRT.git "refs/heads/${REF}" | awk '{print $1}')
+            if [ -z "$SHA" ]; then
+              SHA=$(git ls-remote https://github.com/fxfall/ZWRT.git "refs/tags/${REF}^{}" | awk '{print $1}')
+            fi
+          fi
+          [ -n "$SHA" ] || { echo "::error::无法解析上游 ref=${REF}"; exit 1; }
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "::notice::本轮统一上游 commit ${SHA:0:12} (ref=${REF})"
+      - name: 从 targets.conf 生成「机型 × 双变体」矩阵 + 时间戳
+        id: matrix
+        run: |
+          set -euo pipefail
+          # 北京时间时间戳 yymmdd-HHMM
+          STAMP=$(TZ=Asia/Shanghai date +%y%m%d-%H%M)
+          echo "stamp=$STAMP" >> "$GITHUB_OUTPUT"
+          echo "do_release=${{ inputs.release || true }}" >> "$GITHUB_OUTPUT"
+          echo "check_only=${{ inputs.check_only || false }}" >> "$GITHUB_OUTPUT"
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, sys
+          # 固定编译顺序（2026-12-29 用户要求，长久有效）：
+          # 先 lite 精简版、后 full 全插件版；机型按 G7615 → G7615V2 → F7005TV3。
+          # targets.conf 中的新机型若不在下表，按原顺序追加在末尾，保证不遗漏。
+          DEVICE_ORDER = ['zte_g7615', 'zte_g7615v2', 'zte_f7005tv3']
+          VARIANT_ORDER = [('lite', '精简版'), ('full', '全插件版')]
+          info = {}
+          order = []
+          with open('targets.conf', encoding='utf-8') as f:
+              for line in f:
+                  line = line.strip()
+                  if not line or line.startswith('#'):
+                      continue
+                  parts = [p.strip() for p in line.split('|')]
+                  device, label, soc, prefix = parts[0], parts[1], parts[2], parts[3]
+                  info[device] = (label, soc, prefix)
+                  if device not in order:
+                      order.append(device)
+          if not info:
+              raise SystemExit('::error::targets.conf 未定义任何机型')
+          ordered = [d for d in DEVICE_ORDER if d in info] + [d for d in order if d not in DEVICE_ORDER]
+          rows = []
+          # 变体在外层：前 3 项全是 lite（按机型顺序），后 3 项全是 full（同机型顺序），
+          # 配合 max-parallel: 3 保证第一波先编译全部 lite，第二波再编译全部 full。
+          for variant, vlabel in VARIANT_ORDER:
+              for device in ordered:
+                  label, soc, prefix = info[device]
+                  rows.append({
+                      'device': device,
+                      'label': label,
+                      'soc': soc,
+                      'prefix': prefix,
+                      'variant': variant,
+                      'variant_label': vlabel,
+                  })
+          print('matrix=' + json.dumps({'include': rows}, ensure_ascii=False))
+          order_txt = ', '.join(ordered)
+          print(f'::notice::构建矩阵共 {len(rows)} 项（先 lite 后 full，机型顺序 {order_txt}）', file=sys.stderr)
+          PY
+
+  build:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      # 矩阵顺序由 prepare 固定：先 3 个 lite（G7615 → G7615V2 → F7005TV3），
+      # 再 3 个 full（同机型顺序）；最多 3 项并行，始终保持 lite 优先启动。
+      max-parallel: 3
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 600
+    env:
+      DEVICE: ${{ matrix.device }}
+      LABEL: ${{ matrix.label }}
+      VARIANT: ${{ matrix.variant }}
+      VARIANT_LABEL: ${{ matrix.variant_label }}
+      # 注意：不要命名为 PREFIX——它会作为环境变量泄漏进 OpenWrt 包构建的 make，
+      # 覆盖 libsepol 等包 Makefile 里的 PREFIX ?= /usr，导致头文件装错目录、InstallDev 失败
+      ARTIFACT_PREFIX: ${{ matrix.prefix }}
+      STAMP: ${{ needs.prepare.outputs.stamp }}
+      UPSTREAM_REF: ${{ inputs.upstream_ref || 'next' }}
+      UPSTREAM_SHA: ${{ needs.prepare.outputs.upstream_sha }}
+      DO_RELEASE: ${{ inputs.release || true }}
+      CHECK_ONLY: ${{ inputs.check_only || false }}
+      # ccache 编译缓存：6 个 job 共享同一上游 SHA，绝大多数 C/C++ 目标文件完全一致，
+      # 按机型持久化到 Actions Cache（full/lite 共享，命中率更高），后续编译可跳过
+      # toolchain/内核/不变包的重复编译。OpenWrt 的 rules.mk 强制 CCACHE_DIR=$(TOPDIR)/.ccache，
+      # 且关闭压缩（CCACHE_NOCOMPRESS=true），故缓存体积按 1500M 控制。
+      CCACHE_MAXSIZE: '1500M'
+      CCACHE_COMPILERCHECK: 'content'
+
+    steps:
+      - name: 检出本配置仓库
+        uses: actions/checkout@v5
+        with:
+          path: cfg
+
+      - name: 实时拉取 fxfall/ZWRT 源码
+        run: |
+          set -euo pipefail
+          echo "拉取 fxfall/ZWRT @ ${UPSTREAM_REF}"
+          git clone --depth 1 --branch "${UPSTREAM_REF}" \
+            https://github.com/fxfall/ZWRT.git zwrt || {
+              echo "::error::clone 失败（ref=${UPSTREAM_REF}），回退到默认分支"
+              rm -rf zwrt
+              git clone --depth 1 https://github.com/fxfall/ZWRT.git zwrt
+            }
+          cd zwrt
+          # 强制对齐 prepare 阶段解析出的统一 commit，避免并行任务在长编译期间拉到不同上游版本
+          if [ -n "${UPSTREAM_SHA:-}" ] && [ "$(git rev-parse HEAD)" != "$UPSTREAM_SHA" ]; then
+            git fetch --depth 1 origin "$UPSTREAM_SHA" || {
+              echo "::error::无法拉取统一上游 commit ${UPSTREAM_SHA}，本轮源码可能不一致"; exit 1;
+            }
+            git checkout --detach "$UPSTREAM_SHA"
+          fi
+          echo "UPSTREAM_SHA=$(git rev-parse HEAD)" | tee -a "$GITHUB_ENV"
+          echo "UPSTREAM_REF_USED=$(git rev-parse --abbrev-ref HEAD || echo detached)" | tee -a "$GITHUB_ENV"
+
+      - name: 注入 G7615V2 电信版灯位修正（上游 issue #414）
+        if: ${{ matrix.device == 'zte_g7615v2' }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          p = "zwrt/target/linux/zte/files/arch/arm64/boot/dts/zte/zx279133-zte-g7615v2.dts"
+          s = open(p, encoding="utf-8").read()
+          # 电信版（vid=77）实测灯位：电源 gpio1.6、无线 gpio1.13、WPS gpio0.6
+          # 上游 DTS 沿用联通版定义（电源/无线互换、WPS 引脚无灯），见 fxfall/ZWRT#414
+          subs = [
+              ("led_power: led-power {", "gpios = <&gpio1 13 GPIO_ACTIVE_LOW>;", "gpios = <&gpio1 6 GPIO_ACTIVE_LOW>;"),
+              ("led-wlan {", "gpios = <&gpio1 6 GPIO_ACTIVE_LOW>;", "gpios = <&gpio1 13 GPIO_ACTIVE_LOW>;"),
+              ("led-wps {", "gpios = <&gpio0 5 GPIO_ACTIVE_LOW>;", "gpios = <&gpio0 6 GPIO_ACTIVE_LOW>;"),
+          ]
+          for head, old, new in subs:
+              i = s.index(head)
+              j = s.index(old, i)
+              assert j - i < 300, "灯位节点偏移异常: " + head
+              s = s[:j] + new + s[j + len(old):]
+          open(p, "w", encoding="utf-8").write(s)
+          print("已注入 G7615V2 电信版三处灯位修正（#414）")
+          PY
+
+      - name: 释放磁盘空间
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL \
+                      /usr/local/lib/android /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" || true
+          sudo apt-get clean
+          df -h /
+
+      - name: 安装编译依赖
+        run: |
+          # GitHub runner 偶尔无法访问微软第三方 apt 源（403），移除无关源后重试
+          sudo rm -f /etc/apt/sources.list.d/*microsoft* /etc/apt/sources.list.d/*azure* 2>/dev/null || true
+          sudo apt-get update -y || (sleep 10 && sudo apt-get update -y)
+          sudo apt install -y ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex gawk gettext gcc-multilib \
+            g++-multilib git gnutls-dev gperf haveged help2man intltool lib32gcc-s1 libc6-dev-i386 libelf-dev \
+            libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libpython3-dev \
+            libreadline-dev libssl-dev libtool libyaml-dev libz-dev lld llvm lrzsz mkisofs msmtp nano \
+            ninja-build p7zip p7zip-full patch pkgconf python3 python3-pip python3-ply python3-docutils \
+            python3-pyelftools qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo uglifyjs \
+            upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd
+
+      - name: 拉取外部插件与主题包（XUPnPD 界面 / Lusion 主题）
+        run: |
+          set -euo pipefail
+          cd zwrt
+          mkdir -p package/extra
+          # 本地自带包：AdGuardHome 官方预编译 arm64 二进制（避开 golang1.27/host 源码编译）
+          rm -rf package/extra/adguardhome
+          cp -a ../cfg/packages/adguardhome package/extra/adguardhome
+          echo "已复制本地包 adguardhome（预编译 arm64）"
+          # packages.extra.conf 格式: 标识|URL|ref|目标路径|仓库内包目录|排除文件(可选,逗号分隔相对路径)
+          while IFS='|' read -r name url ref dest subdir excludes; do
+            [ -z "${name:-}" ] && continue
+            case "$name" in \#*) continue;; esac
+            echo "::group::拉取外部包 ${name} @ ${ref}"
+            rm -rf "/tmp/ext-${name}"
+            if ! git clone --depth 1 --branch "${ref}" "$url" "/tmp/ext-${name}"; then
+              if [ "$name" = "luci-theme-lusion" ]; then
+                # 主题仓库消失/不可访问时自动降级回系统默认主题（bootstrap/argon），不中断编译
+                echo "::warning::Lusion 主题仓库不可用（${url} @ ${ref}），自动降级为系统默认主题"
+                echo "LUSION_AVAILABLE=false" >> "$GITHUB_ENV"
+                rm -rf "$dest/${name}"
+                echo "::endgroup::"
+                continue
+              fi
+              echo "::error::外部包 ${name} clone 失败（ref=${ref}）"; exit 1;
+            fi
+            # 记录主题仓库同步版本，便于每次编译核对是否已同步上游最新
+            if [ "$name" = "luci-theme-lusion" ]; then
+              LUSION_SHA=$(git -C "/tmp/ext-${name}" rev-parse HEAD)
+              echo "LUSION_SHA=${LUSION_SHA}" >> "$GITHUB_ENV"
+              echo "LUSION_AVAILABLE=true" >> "$GITHUB_ENV"
+              echo "已同步 Lusion 主题仓库 ${LUSION_SHA:0:12}"
+            fi
+            mkdir -p "$dest"
+            if [ "$subdir" = "." ]; then
+              SRC="/tmp/ext-${name}"
+            else
+              SRC="/tmp/ext-${name}/${subdir}"
+            fi
+            # 复制仓库内每个含 Makefile 的子目录包
+            found=0
+            for d in "$SRC"/*/; do
+              [ -f "${d}Makefile" ] || continue
+              cp -a "$d" "$dest/"
+              found=$((found+1))
+            done
+            # 支持"仓库根目录即单个包"：根目录有 Makefile 时整体复制为一个包目录
+            if [ -f "$SRC/Makefile" ]; then
+              mkdir -p "$dest/${name}"
+              cp -a "$SRC"/. "$dest/${name}"/
+              rm -rf "$dest/${name}/.git"
+              found=$((found+1))
+            fi
+            if [ "$found" -eq 0 ] && [ "$name" = "luci-theme-lusion" ]; then
+              echo "::warning::Lusion 主题包目录缺失，自动降级为系统默认主题"
+              echo "LUSION_AVAILABLE=false" >> "$GITHUB_ENV"
+              echo "::endgroup::"
+              continue
+            fi
+            [ "$found" -gt 0 ] || { echo "::error::${name} 未找到任何包目录"; exit 1; }
+            # 防止 apk 版本号非法（PKG_VERSION 含 -rN 会与 PKG_RELEASE 拼成 x-rN-rM）
+            if [ "$name" = "luci-theme-lusion" ] && [ -f "$dest/${name}/Makefile" ] && grep -qE '^PKG_VERSION:=.*-r[0-9]+' "$dest/${name}/Makefile"; then
+              echo "::warning::Lusion 主题 PKG_VERSION 含 -rN 后缀，apk 会判定版本号非法，自动降级为系统默认主题"
+              echo "LUSION_AVAILABLE=false" >> "$GITHUB_ENV"
+              rm -rf "$dest/${name}"
+              echo "::endgroup::"
+              continue
+            fi
+            # 删除排除文件（例如与主包重名、会冲突的 init 脚本）
+            if [ -n "${excludes:-}" ]; then
+              IFS=',' read -ra EXCL <<< "$excludes"
+              for rel in "${EXCL[@]}"; do
+                [ -z "$rel" ] && continue
+                rm -f "$dest/${name}/${rel}"
+                echo "已排除 ${name}/${rel}"
+              done
+            fi
+            echo "已复制 ${found} 个包到 ${dest}"
+            echo "::endgroup::"
+          done < ../cfg/packages.extra.conf
+
+      - name: 初始化 feeds
+        run: |
+          set -euo pipefail
+          cd zwrt
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+          # 使用本地预编译 arm64 包替代 feeds 中需 golang1.27/host 源码编译的 adguardhome
+          rm -f package/feeds/packages/adguardhome
+
+      - name: 内置 SQM OAF 应用规则库 (oaf.db)
+        run: |
+          set -euo pipefail
+          # 上游 ZWRT 采用「零内置规则」架构，不随固件分发 /etc/sqm-npu/oaf.db；
+          # 未安装时 sqm-npu-ctl 会提示“外部规则库 oaf.db 未安装，应用识别回退为端口/协议分类”。
+          # 本仓库预置 ZOAF v2 规则库（M-OS 26.12.08，887 应用 / 1466 条域名规则 / 16 分类），
+          # 由上游 scripts/compile-oaf-db.py 从 signatures.src 编译，逐字节可复现。
+          mkdir -p zwrt/files/etc/sqm-npu
+          install -m 644 cfg/files/etc/sqm-npu/oaf.db zwrt/files/etc/sqm-npu/oaf.db
+          python3 - <<'PY'
+          import hashlib, os, struct, zlib
+          p = "zwrt/files/etc/sqm-npu/oaf.db"
+          b = open(p, "rb").read()
+          magic, ver, flags, _, recs, payload, crc = struct.unpack("<4sHHQIII", b[:28])
+          assert magic == b"ZOAF" and ver == 2, "ZOAF v2 头部无效"
+          assert len(b) == 28 + payload, "规则库长度不匹配"
+          assert (zlib.crc32(b[28:]) & 0xffffffff) == crc, "规则库 CRC32 校验失败"
+          sha = hashlib.sha256(b).hexdigest()
+          print("已内置 OAF 规则库: ZOAF v%d, %d 条记录, %d 字节, SHA256=%s" % (ver, recs, len(b), sha))
+          with open(os.environ["GITHUB_ENV"], "a") as f:
+              f.write("OAF_DB_SHA=%s\n" % sha)
+          PY
+
+      - name: 写入基础配置 + 应用插件清单并逐个校验（${{ matrix.variant_label }}）
+        run: |
+          set -euo pipefail
+          cd zwrt
+
+          # 基础机型配置（所有机型同一 subtarget）
+          {
+            echo 'CONFIG_TARGET_zte=y'
+            echo 'CONFIG_TARGET_zte_zx279133=y'
+            echo "CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y"
+            echo 'CONFIG_TARGET_ROOTFS_SQUASHFS=y'
+            echo 'CONFIG_TARGET_ROOTFS_INITRAMFS=y'
+            echo 'CONFIG_TARGET_IMAGES_GZIP=y'
+            echo 'CONFIG_LUCI_LANG_zh_Hans=y'
+            # OpenClash 依赖 ruby；aarch64 默认开启 ruby YJIT 后会通过 PKG_BUILD_DEPENDS
+            # 拉入 rust/host（其 bootstrap 需从 CI 下载 LLVM，404 失败）。
+            # 关闭后 ruby 以 --disable-yjit 构建，不再依赖 rust，OpenClash 不受影响。
+            echo '# CONFIG_RUBY_ENABLE_YJIT is not set'
+            # 启用 ccache（上游 config/Config-devel.in 中 CCACHE 依赖 DEVEL，缺 DEVEL 会被 defconfig 丢弃）
+            echo 'CONFIG_DEVEL=y'
+            echo 'CONFIG_CCACHE=y'
+          } > .config
+
+          # 合并插件清单：通用 + 机型专属
+          : > /tmp/plugin-list.txt
+          while IFS= read -r line || [ -n "$line" ]; do
+            [ -z "$line" ] && continue
+            case "$line" in \#*) continue;; esac
+            echo "$line" >> /tmp/plugin-list.txt
+          done < ../cfg/plugins.conf
+          EXTRA="../cfg/plugins-${DEVICE}.conf"
+          if [ -f "$EXTRA" ]; then
+            while IFS= read -r line || [ -n "$line" ]; do
+              [ -z "$line" ] && continue
+              case "$line" in \#*) continue;; esac
+              echo "$line" >> /tmp/plugin-list.txt
+            done < "$EXTRA"
+          fi
+
+          # 精简版（lite）：按 plugins-lite.exclude.conf 剔除指定包，其余与 full 完全一致
+          if [ "$VARIANT" = "lite" ]; then
+            : > /tmp/lite-excludes.txt
+            while IFS= read -r line || [ -n "$line" ]; do
+              [ -z "$line" ] && continue
+              case "$line" in \#*) continue;; esac
+              echo "$line" >> /tmp/lite-excludes.txt
+              sed -i "/^${line}$/d" /tmp/plugin-list.txt
+              # 显式写入 not set：部分包会被上游板级 DEVICE_PACKAGES 默认置 y
+              # （如 G7615V2 板级现默认带 luci-app-zte-fttr / zte-fttrd），
+              # 仅从插件清单删除不足以关闭，必须显式禁用来覆盖 Kconfig 默认值。
+              echo "# CONFIG_PACKAGE_${line} is not set" >> .config
+            done < ../cfg/plugins-lite.exclude.conf
+            echo "精简版已剔除 $(wc -l < /tmp/lite-excludes.txt) 项: $(tr '\n' ' ' < /tmp/lite-excludes.txt)"
+          else
+            : > /tmp/lite-excludes.txt
+          fi
+          cp /tmp/lite-excludes.txt "lite-excludes-${DEVICE}-${VARIANT}.txt"
+
+          # Lusion 主题仓库不可用时，从插件清单移除它，恢复系统默认主题（bootstrap/argon）
+          if [ "${LUSION_AVAILABLE:-true}" != "true" ]; then
+            sed -i '/^luci-theme-lusion$/d' /tmp/plugin-list.txt
+            echo "::warning::Lusion 主题不可用，已移除 luci-theme-lusion，使用系统默认主题"
+          fi
+
+          # 写入全部插件开关（i18n 语言包由 CONFIG_LUCI_LANG_zh_Hans 自动生成，无需单独写）
+          echo "写入插件清单（${VARIANT_LABEL}，$(wc -l < /tmp/plugin-list.txt) 项）..."
+          while IFS= read -r pkg; do
+            [ -z "$pkg" ] && continue
+            case "$pkg" in
+              -*)
+                echo "# CONFIG_PACKAGE_${pkg#-} is not set" >> .config
+                ;;
+              \?*)                # ? 前缀 = 尽力而为，依赖不满足不阻塞
+                echo "CONFIG_PACKAGE_${pkg#\?}=y" >> .config
+                ;;
+              luci-i18n-*) ;;     # 由 CONFIG_LUCI_LANG_zh_Hans=y 自动生成
+              *)
+                echo "CONFIG_PACKAGE_${pkg}=y" >> .config
+                ;;
+            esac
+          done < /tmp/plugin-list.txt
+
+          # make defconfig 是 Kconfig 的权威判定：不存在的符号会被丢弃，
+          # 依赖不满足的包会被自动设为 not set。据此逐个校验最可靠。
+          make defconfig
+
+          # 反向校验强制关闭项（- 前缀）：防止上游板级 DEVICE_PACKAGES 的
+          # default y 覆盖 .config 中的 not set（例如关闭板级 prplmesh / prplmesh-helper）
+          while IFS= read -r pkg; do
+            [ -z "$pkg" ] && continue
+            case "$pkg" in
+              -*)
+                real="${pkg#-}"
+                if grep -q "^CONFIG_PACKAGE_${real}=y$" .config; then
+                  echo "::error::强制关闭项 '${real}' 仍被 defconfig 启用（可能来自上游板级 DEVICE_PACKAGES 默认包）"
+                  exit 1
+                fi
+                echo "  DISABLED ${real}"
+                ;;
+            esac
+          done < /tmp/plugin-list.txt
+
+          # 兜底：若 rust/host 依赖被重新打开会白等一小时编译，这里提前拦住。
+          # 来源可能有两个：ruby YJIT，或 shadowsocks-rust / shadow-tls 等 rust 组件。
+          if grep -q '^CONFIG_RUBY_ENABLE_YJIT=y$' .config || \
+             grep -q '^CONFIG_PACKAGE_shadowsocks-rust-sslocal=y$' .config || \
+             grep -q '^CONFIG_PACKAGE_shadow-tls=y$' .config; then
+            echo "::error::检测到会拉入 rust/host 的配置（ruby YJIT / shadowsocks-rust / shadow-tls），LLVM 下载会失败"
+            grep -E 'RUBY_ENABLE_YJIT|shadowsocks-rust|shadow-tls' .config || true
+            exit 1
+          fi
+
+          echo "校验插件是否真正生效..."
+          while IFS= read -r pkg; do
+            [ -z "$pkg" ] && continue
+            case "$pkg" in
+              -*|luci-i18n-*) echo "  SKIP ${pkg}"; continue ;;
+            esac
+            real="${pkg#\?}"
+            if grep -q "^CONFIG_PACKAGE_${real}=y$" .config; then
+              echo "  OK   ${real}"
+            elif [[ "$pkg" == \?* ]]; then
+              echo "  WARN ${real}（可选，依赖未满足已跳过）"
+            else
+              echo "::error::插件 '${real}' 未生效（${DEVICE} / ${VARIANT}）：可能包名不存在或依赖不满足。请检查 plugins.conf / packages.extra.conf"
+              echo "--- 相关 .config 片段 ---"
+              grep -i "$real" .config || true
+              exit 1
+            fi
+          done < /tmp/plugin-list.txt
+
+          # 精简版额外确认剔除项确实未编入
+          if [ "$VARIANT" = "lite" ]; then
+            while IFS= read -r pkg; do
+              [ -z "$pkg" ] && continue
+              if grep -q "^CONFIG_PACKAGE_${pkg}=y$" .config; then
+                echo "::error::精简版不应包含 ${pkg}，但 defconfig 仍启用了它（可能被其他包依赖拉回）"
+                exit 1
+              fi
+              echo "  EXCLUDED ${pkg}"
+            done < /tmp/lite-excludes.txt
+          fi
+
+          # 校验机型确实生效
+          grep -q "^CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y$" .config || {
+            echo "::error::机型 ${DEVICE} 未生效，检查 targets.conf 中的 device_id 是否与上游 define Device 一致"; exit 1;
+          }
+          echo "OK 机型 ${DEVICE} / ${VARIANT_LABEL} 已生效"
+          # packages-*.txt 只记录正向编入的插件；- 前缀强制关闭项单列到 build-info 的 DISABLED_PACKAGES
+          grep -v '^-' /tmp/plugin-list.txt > "packages-${DEVICE}-${VARIANT}.txt"
+          echo "UPSTREAM_SHA=${UPSTREAM_SHA}" > "build-info-${DEVICE}-${VARIANT}.txt"
+          echo "DEVICE=${DEVICE}" >> "build-info-${DEVICE}-${VARIANT}.txt"
+          echo "VARIANT=${VARIANT}" >> "build-info-${DEVICE}-${VARIANT}.txt"
+          echo "STAMP=${STAMP}" >> "build-info-${DEVICE}-${VARIANT}.txt"
+          echo "LUSION_SHA=${LUSION_SHA:-}" >> "build-info-${DEVICE}-${VARIANT}.txt"
+          echo "LUSION_AVAILABLE=${LUSION_AVAILABLE:-true}" >> "build-info-${DEVICE}-${VARIANT}.txt"
+          echo "OAF_DB_SHA=${OAF_DB_SHA:-}" >> "build-info-${DEVICE}-${VARIANT}.txt"
+          echo "LITE_EXCLUDES=$(tr '\n' ',' < /tmp/lite-excludes.txt)" >> "build-info-${DEVICE}-${VARIANT}.txt"
+          echo "DISABLED_PACKAGES=$(grep '^-' /tmp/plugin-list.txt | sed 's/^-//' | tr '\n' ',')" >> "build-info-${DEVICE}-${VARIANT}.txt"
+          # 默认主题设为 Lusion：主题自带 85_luci-theme-lusion 之外再兜底，确保首次启动即生效；
+          # 主题不可用时跳过，LuCI 自然使用系统默认 bootstrap/argon
+          if [ "${LUSION_AVAILABLE:-true}" = "true" ]; then
+            mkdir -p files/etc/uci-defaults
+            printf '%s\n' '#!/bin/sh' 'uci -q set luci.themes.Lusion=/luci-static/lusion' 'uci -q set luci.main.mediaurlbase=/luci-static/lusion' 'uci -q commit luci' 'exit 0' > files/etc/uci-defaults/99_lusion_default
+            chmod +x files/etc/uci-defaults/99_lusion_default
+          fi
+          # zmeshd 默认关闭保护：仅在编入 zmeshd 的 full 版注入；序号 91 晚于包自带 90-zmesh-migrate，
+          # 首次启动时把 zmesh.global.enabled 设为 0，避免自动接管/改写实机现有 Wi-Fi，
+          # LuCI「网络 → Mesh Network」菜单与全部功能保留，需要时在界面一键启用。
+          if grep -q '^CONFIG_PACKAGE_zmeshd=y$' .config; then
+            mkdir -p files/etc/uci-defaults
+            printf '%s\n' '#!/bin/sh' 'uci -q set zmesh.global.enabled=0' 'uci -q commit zmesh' 'exit 0' > files/etc/uci-defaults/91_zmesh_default_off
+            chmod +x files/etc/uci-defaults/91_zmesh_default_off
+            echo "已注入 zmeshd 默认关闭保护（91_zmesh_default_off）"
+          fi
+
+      - name: 内置 OpenClash Mihomo(Meta) 内核
+        run: |
+          set -euo pipefail
+          # 三机型均为 aarch64(cortex-a53)，使用 OpenClash 官方 core 分支预编译 arm64 内核；
+          # 注入 zwrt/files 会自动合并进 rootfs，无需本机编译 Go（避开 Go 版本坑），
+          # 且内置版本与 core_version 一致，刷机后离线即可直接启动 OpenClash。
+          CORE_BASE="https://raw.githubusercontent.com/vernesong/OpenClash/core/master"
+          # core_version 有两行：第 1 行 meta 内核版本，第 2 行 smart 内核版本；只取第 1 行
+          CORE_VER=$(curl -fsSL --retry 3 "${CORE_BASE}/core_version" | head -1 | tr -d '\r\n')
+          [ -n "$CORE_VER" ] || { echo "::error::无法获取 OpenClash core_version"; exit 1; }
+          TMPD=$(mktemp -d)
+          curl -fsSL --retry 3 -o "$TMPD/clash-meta.tar.gz" "${CORE_BASE}/meta/clash-linux-arm64.tar.gz"
+          tar -xzf "$TMPD/clash-meta.tar.gz" -C "$TMPD"
+          BIN=$(find "$TMPD" -maxdepth 2 -type f -not -name '*.tar.gz' -size +1M | head -1)
+          [ -n "$BIN" ] || { echo "::error::内核压缩包中未找到二进制"; exit 1; }
+          mkdir -p zwrt/files/etc/openclash/core
+          install -m 755 "$BIN" zwrt/files/etc/openclash/core/clash_meta
+          chmod +x zwrt/files/etc/openclash/core/clash_meta
+          echo "OPENCLASH_CORE_VERSION=${CORE_VER}" >> "$GITHUB_ENV"
+          echo "OPENCLASH_CORE_VERSION=${CORE_VER}" >> "zwrt/build-info-${DEVICE}-${VARIANT}.txt"
+          echo "已内置 Mihomo(Meta) 内核 ${CORE_VER}:"
+          ls -lh zwrt/files/etc/openclash/core/clash_meta
+
+      - name: 恢复 ccache 编译缓存
+        if: ${{ env.CHECK_ONLY != 'true' }}
+        uses: actions/cache/restore@v4
+        with:
+          # OpenWrt rules.mk 强制 export CCACHE_DIR=$(TOPDIR)/.ccache，故缓存该目录
+          path: zwrt/.ccache
+          # key 含 run_id 保证每次都能保存一份新缓存；restore-keys 按机型匹配最近一次（full/lite 共享）
+          key: zwrt-ccache-${{ matrix.device }}-${{ github.run_id }}
+          restore-keys: |
+            zwrt-ccache-${{ matrix.device }}-
+
+      - name: 下载源码包
+        if: ${{ env.CHECK_ONLY != 'true' }}
+        run: |
+          set -euo pipefail
+          cd zwrt
+          make download -j$(nproc) || (echo '并行下载失败，串行重试' && make download -j1 V=s)
+
+      - name: 编译固件
+        if: ${{ env.CHECK_ONLY != 'true' }}
+        run: |
+          set -euo pipefail
+          cd zwrt
+          grep -q '^CONFIG_CCACHE=y$' .config || { echo '::error::ccache 未生效'; exit 1; }
+          export CCACHE_DIR="$PWD/.ccache"
+          ccache -M "${CCACHE_MAXSIZE:-1500M}"
+          ccache -s || true
+          # 必须让 OpenWrt 顶层 make 自行调度 tools、toolchain、package 的完整依赖，
+          # 不能提前单独编译目标包（会缺少 toolchain/install 等前置阶段）。
+          # 若并行构建在 libsepol 留下空 install 目录，清理后重试；不清理残留会导致
+          # 后续串行重试反复命中同一个空目录。
+          make -j$(nproc) || {
+            echo '首次编译失败，清理 libsepol 残留后重试'
+            make package/libs/libsepol/clean || true
+            make -j$(nproc) V=s
+          }
+          ccache -s || true
+
+      - name: 保存 ccache 编译缓存
+        if: ${{ success() }}
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: zwrt/.ccache
+          key: zwrt-ccache-${{ matrix.device }}-${{ github.run_id }}
+
+      - name: 收集产物（squashfs-sysupgrade.bin + initramfs.itb）
+        if: ${{ env.CHECK_ONLY != 'true' }}
+        id: collect
+        run: |
+          set -euo pipefail
+          cd zwrt
+          OUT="bin/targets/zte/zx279133"
+          ls -lh "$OUT" || true
+          DEST="../out-${DEVICE}-${VARIANT}"
+          mkdir -p "$DEST"
+          BIN=$(find "$OUT" -maxdepth 1 -type f -name "*${ARTIFACT_PREFIX}*squashfs-sysupgrade.bin" | head -1)
+          ITB=$(find "$OUT" -maxdepth 1 -type f -name "*${ARTIFACT_PREFIX}*initramfs.itb" | head -1)
+          [ -n "$BIN" ] || { echo "::error::未找到 ${DEVICE} 的 squashfs-sysupgrade.bin"; exit 1; }
+          [ -n "$ITB" ] || { echo "::error::未找到 ${DEVICE} 的 initramfs.itb"; exit 1; }
+          # 两套变体的原始文件名相同，按 -full / -lite 重命名以在同一 Release 中共存
+          cp "$BIN" "$DEST/$(basename "$BIN" .bin)-${VARIANT}.bin"
+          cp "$ITB" "$DEST/$(basename "$ITB" .itb)-${VARIANT}.itb"
+          cp "packages-${DEVICE}-${VARIANT}.txt" "build-info-${DEVICE}-${VARIANT}.txt" "$DEST/"
+          cd "$DEST"
+          sha256sum * > "SHA256SUMS-${VARIANT}.txt"
+          ls -lh
+          echo "bin_name=$(basename "$BIN" .bin)-${VARIANT}.bin" >> "$GITHUB_OUTPUT"
+          echo "itb_name=$(basename "$ITB" .itb)-${VARIANT}.itb" >> "$GITHUB_OUTPUT"
+
+      - name: 上传 Actions artifact
+        if: ${{ env.CHECK_ONLY != 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: zwrt-${{ matrix.device }}-${{ matrix.variant }}-${{ needs.prepare.outputs.stamp }}
+          path: out-${{ matrix.device }}-${{ matrix.variant }}/
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    needs: [prepare, build]
+    runs-on: ubuntu-24.04
+    if: ${{ needs.prepare.outputs.do_release == 'true' && needs.prepare.outputs.check_only != 'true' }}
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      STAMP: ${{ needs.prepare.outputs.stamp }}
+      UPSTREAM_REF: ${{ inputs.upstream_ref || 'next' }}
+    steps:
+      - name: 检出本配置仓库
+        uses: actions/checkout@v5
+
+      - name: 汇总双变体产物
+        uses: actions/download-artifact@v4
+        with:
+          pattern: zwrt-*-${{ needs.prepare.outputs.stamp }}
+          path: artifacts
+
+      - name: 按机型发布 Release（每机型含 full + lite 两套固件，保留最近 2 次）
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, subprocess
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          stamp = os.environ["STAMP"]
+          upstream_ref = os.environ.get("UPSTREAM_REF", "next")
+
+          def gh(*args):
+              return subprocess.check_output(["gh", *args], text=True)
+
+          devices = []
+          labels = {}
+          with open("targets.conf", encoding="utf-8") as f:
+              for line in f:
+                  line = line.strip()
+                  if not line or line.startswith("#"): continue
+                  p = [x.strip() for x in line.split("|")]
+                  devices.append(p[0]); labels[p[0]] = p[1]
+          assert devices, "targets.conf 为空"
+
+          for device in devices:
+              out_dir = "release-" + device
+              os.makedirs(out_dir, exist_ok=True)
+              for variant in ("full", "lite"):
+                  src = "artifacts/zwrt-%s-%s-%s" % (device, variant, stamp)
+                  if not os.path.isdir(src):
+                      raise SystemExit("::error::缺少产物目录 " + src)
+                  for fn in sorted(os.listdir(src)):
+                      os.replace(os.path.join(src, fn), os.path.join(out_dir, fn))
+
+              pkgs = {}
+              info = {}
+              for variant in ("full", "lite"):
+                  pf = os.path.join(out_dir, "packages-%s-%s.txt" % (device, variant))
+                  pkgs[variant] = [l.strip() for l in open(pf, encoding="utf-8")
+                                   if l.strip() and not l.strip().startswith("#")]
+                  bf = os.path.join(out_dir, "build-info-%s-%s.txt" % (device, variant))
+                  info[variant] = dict(l.split("=", 1) for l in open(bf, encoding="utf-8") if "=" in l)
+
+              sha = info["full"].get("UPSTREAM_SHA", "")
+              lusion_sha = info["full"].get("LUSION_SHA", "")[:12]
+              lusion_ok = info["full"].get("LUSION_AVAILABLE", "true") == "true" and lusion_sha
+              core_ver = info["full"].get("OPENCLASH_CORE_VERSION", "")
+              oaf_sha = info["full"].get("OAF_DB_SHA", "")[:12]
+              excludes = [x for x in info["lite"].get("LITE_EXCLUDES", "").split(",") if x]
+
+              out = []
+              out.append("## %s (%s)\n\n" % (labels[device], device))
+              out.append("- 源码：fxfall/ZWRT @ %s (`%s`)\n" % (upstream_ref, sha))
+              out.append("- 编译时间：%s (Asia/Shanghai)\n" % stamp)
+              out.append("- 本版提供 **2 个固件**（同一机型、不同插件集，任选其一刷入）：\n\n")
+              for variant, vlabel in [("full", "全插件版 full"), ("lite", "精简版 lite")]:
+                  bins = [fn for fn in sorted(os.listdir(out_dir)) if fn.endswith("-%s.bin" % variant)]
+                  itbs = [fn for fn in sorted(os.listdir(out_dir)) if fn.endswith("-%s.itb" % variant)]
+                  out.append("  - **%s**：`%s`、`%s`（共 %d 项插件，清单见 `packages-%s-%s.txt`）\n"
+                             % (vlabel, bins[0], itbs[0], len(pkgs[variant]), device, variant))
+              out.append("\n> 变体说明：**full 全插件版**含 Mesh 主控 `zmeshd` + `luci-app-zmesh`（LuCI「网络 → Mesh Network」，默认关闭保护）；**lite 精简版不含 zmeshd / luci-app-zmesh**。上游板级默认包 `prplmesh` / `prplmesh-helper` 已强制关闭，由 zmeshd 替代。\n")
+              out.append("\n刷机：sysupgrade.bin 用于系统内升级；initramfs.itb 用于 U-Boot 首次刷入/救砖。刷前务必备份原厂固件。\n")
+              if oaf_sha:
+                  out.append("\n> **SQM 应用识别**：已内置 ZOAF v2 外部规则库 `/etc/sqm-npu/oaf.db`（M-OS 26.12.08，887 应用 / 1466 条域名规则 / 16 分类，SHA256 `%s`），刷机即用，无需手动上传；可在 LuCI「网络 → ZTE SQM → 规则中心」替换或补充 `custom_oaf.cfg`。\n" % oaf_sha)
+              if "adguardhome" in pkgs["full"]:
+                  out.append("\n> **去广告**：已用 AdGuard Home 替代 adblock，内置官方 v1.0.3 arm64 预编译二进制与 LuCI「服务 → AdGuard Home」界面；UCI 默认 `enabled=0`，不影响原 DNS，启用时由 AGH 接管 DNS 53 端口。\n")
+
+              # 基准版本（仓库清空后的首次编译）只写当前固件介绍，不输出历史变更记录
+              prev = None
+              try:
+                  data = json.loads(gh("release", "list", "--repo", repo, "--limit", "100",
+                                       "--json", "tagName,createdAt"))
+                  tags = sorted([r["tagName"] for r in data
+                                 if r["tagName"].startswith(device + "-")], reverse=True)
+                  if tags:
+                      prev = tags[0]
+              except Exception as e:
+                  print("::warning::查询上一版本失败:", e)
+
+              if not prev:
+                  out.append("\n---\n\n## 当前固件介绍\n\n")
+                  out.append("### 全插件版（full，%d 项）\n\n" % len(pkgs["full"]))
+                  for p in pkgs["full"]:
+                      out.append("- `%s`\n" % p)
+                  out.append("\n### 精简版（lite，%d 项）\n\n" % len(pkgs["lite"]))
+                  out.append("在全插件版基础上移除：%s。\n\n" % (", ".join("`%s`" % x for x in excludes) if excludes else "无"))
+                  for p in pkgs["lite"]:
+                      out.append("- `%s`\n" % p)
+                  if lusion_ok:
+                      out.append("\n主题：Lusion（默认，玻璃拟态风格，同步 cheneylaw/luci-theme-lusion@%s）；保留系统默认 bootstrap 兜底。\n" % lusion_sha)
+                  else:
+                      out.append("\n主题：系统默认（bootstrap/argon）——Lusion 主题仓库不可用或版本号非法，已自动降级恢复默认主题。\n")
+                  out.append("代理：仅 OpenClash（LuCI「服务 → OpenClash」），Mihomo(Meta) 内核随固件内置。\n")
+                  if core_ver:
+                      out.append("OpenClash 的 Mihomo(Meta) 内核已随固件内置（`%s`，`/etc/openclash/core/clash_meta`），刷机后离线即可启动。\n" % core_ver)
+                  disabled = [x for x in info["full"].get("DISABLED_PACKAGES", "").split(",") if x]
+                  if disabled:
+                      out.append("已强制关闭上游板级默认包：%s（替换为 zmeshd，避免两套 1905.1 控制面并存）。\n"
+                                 % ", ".join("`%s`" % x for x in disabled))
+                  if "zmeshd" in pkgs["full"]:
+                      out.append("Mesh 主控：`zmeshd` + `luci-app-zmesh` **仅 full 全插件版提供**（LuCI「网络 → Mesh Network」可见可配置，支持 ZTE FTTR / RoomPON 纳管；首次启动由 `91_zmesh_default_off` 默认关闭，不改写现有 Wi-Fi，需时在界面启用）。**精简版 lite 不含 zmeshd / luci-app-zmesh**（见上方移除清单）。\n")
+                  if device == "zte_g7615v2":
+                      out.append("\n> **电信/联通通用**：同一 `zte_g7615v2` profile 与 DTS，电信版（原厂 V3.0.0P1N7）已实机完整五步刷机验证通过，联通版（V3.0.5P1N25）分区与引导结构一致；严禁刷写 `mtd0`（u-boot）。\n")
+                      out.append("\n> **本地补丁（上游 issue #414）**：G7615V2 电信版（vid=77）DTS 灯位修正，按社区实机验证将电源灯改为 `gpio1.6`、无线灯改为 `gpio1.13`、WPS 灯改为 `gpio0.6`。\n")
+              else:
+                  # 对比上一版本（按 full 变体清单与上游 SHA）
+                  added, removed = [], []
+                  prev_sha = ""
+                  pdir = "prev-" + device
+                  os.makedirs(pdir, exist_ok=True)
+                  try:
+                      subprocess.run(["gh", "release", "download", prev, "--repo", repo,
+                                      "--pattern", "packages-%s-full.txt" % device,
+                                      "--pattern", "build-info-%s-full.txt" % device,
+                                      "--dir", pdir, "--clobber"], check=True)
+                      old_pkgs = [l.strip() for l in open(os.path.join(pdir, "packages-%s-full.txt" % device), encoding="utf-8")
+                                  if l.strip() and not l.strip().startswith("#")]
+                      added = sorted(set(pkgs["full"]) - set(old_pkgs))
+                      removed = sorted(set(old_pkgs) - set(pkgs["full"]))
+                      for line in open(os.path.join(pdir, "build-info-%s-full.txt" % device), encoding="utf-8"):
+                          if line.startswith("UPSTREAM_SHA="):
+                              prev_sha = line.strip().split("=", 1)[1]
+                  except Exception as e:
+                      print("::warning::读取上一版本清单失败:", e)
+
+                  commits = []
+                  if prev_sha and prev_sha != sha:
+                      try:
+                          cmp = json.loads(gh("api", "repos/fxfall/ZWRT/compare/%s...%s" % (prev_sha, sha)))
+                          commits = [c["commit"]["message"].splitlines()[0] for c in cmp.get("commits", [])]
+                      except Exception as e:
+                          print("::warning::查询上游提交差异失败:", e)
+
+                  out.append("\n---\n\n## 本次变更（相对 %s）\n\n" % prev)
+                  if not added and not removed and not commits:
+                      out.append("与上次编译无更改内容。\n")
+                  else:
+                      if commits:
+                          out.append("- 上游源码新增 %d 个提交：\n\n" % len(commits))
+                          for idx, msg in enumerate(commits, 1):
+                              out.append("  %d. %s\n" % (idx, msg.replace("\n", " ").strip()))
+                      else:
+                          out.append("- 上游源码未变化\n")
+                      out.append("- 插件新增：%s\n" % (", ".join("`%s`" % p for p in added) if added else "无"))
+                      out.append("- 插件移除：%s\n" % (", ".join("`%s`" % p for p in removed) if removed else "无"))
+
+              with open(os.path.join(out_dir, "release-notes.md"), "w", encoding="utf-8") as f:
+                  f.write("".join(out))
+
+              tag = "%s-%s" % (device, stamp)
+              assets = [os.path.join(out_dir, fn) for fn in sorted(os.listdir(out_dir)) if fn != "release-notes.md"]
+              subprocess.run(["gh", "release", "create", tag, *assets,
+                              "--repo", repo, "--title", "%s · %s（full + lite）" % (labels[device], stamp),
+                              "--notes-file", os.path.join(out_dir, "release-notes.md")], check=True)
+              print("已发布", tag, "资产", len(assets), flush=True)
+
+              # 每机型只保留最近 2 次 Release
+              data = json.loads(gh("release", "list", "--repo", repo, "--limit", "100",
+                                   "--json", "tagName,createdAt"))
+              tags = sorted([r for r in data if r["tagName"].startswith(device + "-")],
+                            key=lambda r: r["createdAt"], reverse=True)
+              for r in tags[2:]:
+                  print("删除旧 release:", r["tagName"], flush=True)
+                  subprocess.run(["gh", "release", "delete", r["tagName"], "--repo", repo,
+                                  "--yes", "--cleanup-tag"], check=False)
+          PY
