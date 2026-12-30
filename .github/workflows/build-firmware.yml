@@ -2,9 +2,9 @@ name: Build ZWRT Firmware (Full Only)
 
 # 每天 2 次（北京时间 00:23 与 12:26）自动编译；GitHub schedule 按 UTC，故写前一日 16:23 与当日 04:26
 on:
-  schedule:
-    - cron: '23 16 * * *'
-    - cron: '26 4 * * *'
+#  schedule:
+#    - cron: '23 16 * * *'
+#    - cron: '26 4 * * *'
   workflow_dispatch:
     inputs:
       upstream_ref:
